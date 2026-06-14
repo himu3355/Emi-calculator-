@@ -12,5 +12,8 @@ data class SavedLoan(
     val tenureYears: Int,
     val taxRate: Double,
     val currency: String,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val userEmail: String? = null,
+    val syncStatus: String = "SYNCED" // "SYNCED", "PENDING", "DELETED"
 )
+

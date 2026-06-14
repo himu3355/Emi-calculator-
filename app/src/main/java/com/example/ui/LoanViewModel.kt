@@ -13,6 +13,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.LoanDatabase
 import com.example.data.LoanRepository
 import com.example.data.SavedLoan
+import com.example.data.api.CloudLoan
+import com.example.data.api.SyncServiceClient
 import com.example.util.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,6 +33,7 @@ class LoanViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = LoanDatabase.getDatabase(application)
     private val repository = LoanRepository(database.savedLoanDao)
+    private val sharedPrefs = application.getSharedPreferences("home_loan_emi_prefs", Context.MODE_PRIVATE)
 
     // Current State values
     var principalInput by mutableStateOf("100000")
@@ -62,28 +65,48 @@ class LoanViewModel(application: Application) : AndroidViewModel(application) {
     val rateScenarios: StateFlow<List<ScenarioResult>> = _rateScenarios.asStateFlow()
 
     // Persistent Saved Loans from database
-    val savedLoans: StateFlow<List<SavedLoan>> = repository.allSavedLoans.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = emptyList()
-    )
+    private val _userLoansState = MutableStateFlow<List<SavedLoan>>(emptyList())
+    val savedLoans: StateFlow<List<SavedLoan>> = _userLoansState.asStateFlow()
 
     // Dark Mode settings
     private var _isDarkMode = MutableStateFlow(true)
     val isDarkMode: StateFlow<Boolean> = _isDarkMode.asStateFlow()
 
     // Biometric lock configurations
-    private val sharedPrefs = application.getSharedPreferences("home_loan_emi_prefs", Context.MODE_PRIVATE)
-    
     private val _isBiometricEnabled = MutableStateFlow(sharedPrefs.getBoolean("biometric_enabled", false))
     val isBiometricEnabled: StateFlow<Boolean> = _isBiometricEnabled.asStateFlow()
 
     private val _isAppLocked = MutableStateFlow(sharedPrefs.getBoolean("biometric_enabled", false))
     val isAppLocked: StateFlow<Boolean> = _isAppLocked.asStateFlow()
 
+    // Authentication and synchronization state
+    private val syncServiceClient = SyncServiceClient(application)
+
+    private val _currentUserEmail = MutableStateFlow<String?>(sharedPrefs.getString("auth_user_email", null))
+    val currentUserEmail: StateFlow<String?> = _currentUserEmail.asStateFlow()
+
+    private val _authToken = MutableStateFlow<String?>(sharedPrefs.getString("auth_token", null))
+    val authToken: StateFlow<String?> = _authToken.asStateFlow()
+
+    private val _isSyncing = MutableStateFlow(false)
+    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
+
+    private val _syncMessage = MutableStateFlow<String?>(null)
+    val syncMessage: StateFlow<String?> = _syncMessage.asStateFlow()
+
+    private val _syncLog = MutableStateFlow<List<String>>(emptyList())
+    val syncLog: StateFlow<List<String>> = _syncLog.asStateFlow()
+
+    private val _isRegisterMode = MutableStateFlow(false)
+    val isRegisterMode: StateFlow<Boolean> = _isRegisterMode.asStateFlow()
+
+    private val _authError = MutableStateFlow<String?>(null)
+    val authError: StateFlow<String?> = _authError.asStateFlow()
+
     init {
         // Initial setup run
         recalculate()
+        observeLoansForCurrentUser()
     }
 
     fun recalculate() {
@@ -157,6 +180,20 @@ class LoanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Database integrations
+    fun observeLoansForCurrentUser() {
+        viewModelScope.launch {
+            val email = _currentUserEmail.value
+            val loansFlow = if (email == null) {
+                repository.getGuestLoans()
+            } else {
+                repository.getLoansForUser(email)
+            }
+            loansFlow.collect {
+                _userLoansState.value = it
+            }
+        }
+    }
+
     fun saveCurrentLoanProfile(title: String, context: Context) {
         val p = principalInput.toDoubleOrNull() ?: 0.0
         val r = interestRateInput.toDoubleOrNull() ?: 0.0
@@ -168,6 +205,9 @@ class LoanViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val email = _currentUserEmail.value
+        val syncState = if (email == null) "SYNCED" else "PENDING"
+
         viewModelScope.launch {
             repository.insertLoan(
                 SavedLoan(
@@ -176,10 +216,17 @@ class LoanViewModel(application: Application) : AndroidViewModel(application) {
                     interestRate = r,
                     tenureYears = t,
                     taxRate = tax,
-                    currency = _selectedCurrency.value.code
+                    currency = _selectedCurrency.value.code,
+                    userEmail = email,
+                    syncStatus = syncState
                 )
             )
             Toast.makeText(context, Localization.get("save_success", _currentLanguage.value), Toast.LENGTH_SHORT).show()
+            
+            // Auto sync changes
+            if (email != null) {
+                triggerSyncSilent()
+            }
         }
     }
 
@@ -198,8 +245,169 @@ class LoanViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSavedProfile(profile: SavedLoan) {
+        val email = _currentUserEmail.value
         viewModelScope.launch {
             repository.deleteLoan(profile)
+            if (email != null) {
+                triggerSyncSilent()
+            }
+        }
+    }
+
+    // Authentication and Sync actions
+    fun toggleAuthMode() {
+        _isRegisterMode.value = !_isRegisterMode.value
+        _authError.value = null
+    }
+
+    private fun addSyncLog(message: String) {
+        val current = _syncLog.value.toMutableList()
+        current.add(0, "[Local Log] $message")
+        _syncLog.value = current.take(10)
+    }
+
+    fun handleAuthSubmit(emailInput: String, passInput: String, context: Context) {
+        _authError.value = null
+        if (emailInput.isBlank() || !emailInput.contains("@") || passInput.length < 4) {
+            _authError.value = "Enter a valid email and minimum 4-character password."
+            return
+        }
+
+        viewModelScope.launch {
+            _isSyncing.value = true
+            _syncMessage.value = if (_isRegisterMode.value) "Registering account..." else "Logging in..."
+            
+            val response = if (_isRegisterMode.value) {
+                syncServiceClient.registerUser(emailInput, passInput)
+            } else {
+                syncServiceClient.loginUser(emailInput, passInput)
+            }
+
+            if (response.success && response.token != null) {
+                _currentUserEmail.value = response.email
+                _authToken.value = response.token
+                
+                sharedPrefs.edit()
+                    .putString("auth_user_email", response.email)
+                    .putString("auth_token", response.token)
+                    .apply()
+
+                addSyncLog("Authenticated as ${response.email}")
+                Toast.makeText(context, response.message, Toast.LENGTH_SHORT).show()
+                
+                observeLoansForCurrentUser()
+                triggerSync(context)
+            } else {
+                _authError.value = response.message
+            }
+            _isSyncing.value = false
+        }
+    }
+
+    fun handleLogOut() {
+        val email = _currentUserEmail.value
+        if (email != null) {
+            addSyncLog("Session ended for $email")
+        }
+        _currentUserEmail.value = null
+        _authToken.value = null
+        sharedPrefs.edit()
+            .remove("auth_user_email")
+            .remove("auth_token")
+            .apply()
+
+        observeLoansForCurrentUser()
+    }
+
+    fun triggerSync(context: Context) {
+        val email = _currentUserEmail.value ?: return
+        val token = _authToken.value ?: return
+
+        viewModelScope.launch {
+            _isSyncing.value = true
+            _syncMessage.value = "Synchronizing profiles..."
+            addSyncLog("Connecting to cloud synchronization service...")
+
+            val localLoans = _userLoansState.value
+            val clientLoans = localLoans.map {
+                CloudLoan(
+                    title = it.title,
+                    principal = it.principal,
+                    interestRate = it.interestRate,
+                    tenureYears = it.tenureYears,
+                    taxRate = it.taxRate,
+                    currency = it.currency,
+                    timestamp = it.timestamp
+                )
+            }
+
+            val result = syncServiceClient.synchronizeLoans(token, clientLoans)
+            if (result.success) {
+                repository.clearUserLoans(email)
+                result.activeCloudLoans.forEach { cloud ->
+                    repository.insertLoan(
+                        SavedLoan(
+                            title = cloud.title,
+                            principal = cloud.principal,
+                            interestRate = cloud.interestRate,
+                            tenureYears = cloud.tenureYears,
+                            taxRate = cloud.taxRate,
+                            currency = cloud.currency,
+                            timestamp = cloud.timestamp,
+                            userEmail = email,
+                            syncStatus = "SYNCED"
+                        )
+                    )
+                }
+                _syncMessage.value = result.message
+                addSyncLog("Cloud synchronization completed.")
+                addSyncLog("Successfully synced ${result.activeCloudLoans.size} profiles.")
+                Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+            } else {
+                _syncMessage.value = result.message
+                addSyncLog("Interrupted: ${result.message}")
+                Toast.makeText(context, result.message, Toast.LENGTH_SHORT).show()
+            }
+            _isSyncing.value = false
+        }
+    }
+
+    private suspend fun triggerSyncSilent() {
+        val email = _currentUserEmail.value ?: return
+        val token = _authToken.value ?: return
+
+        val localLoans = _userLoansState.value
+        val clientLoans = localLoans.map {
+            CloudLoan(
+                title = it.title,
+                principal = it.principal,
+                interestRate = it.interestRate,
+                tenureYears = it.tenureYears,
+                taxRate = it.taxRate,
+                currency = it.currency,
+                timestamp = it.timestamp
+            )
+        }
+
+        val result = syncServiceClient.synchronizeLoans(token, clientLoans)
+        if (result.success) {
+            repository.clearUserLoans(email)
+            result.activeCloudLoans.forEach { cloud ->
+                repository.insertLoan(
+                    SavedLoan(
+                        title = cloud.title,
+                        principal = cloud.principal,
+                        interestRate = cloud.interestRate,
+                        tenureYears = cloud.tenureYears,
+                        taxRate = cloud.taxRate,
+                        currency = cloud.currency,
+                        timestamp = cloud.timestamp,
+                        userEmail = email,
+                        syncStatus = "SYNCED"
+                    )
+                )
+            }
+            addSyncLog("Quiet push update: successfully synced.")
         }
     }
 
