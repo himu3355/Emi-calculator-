@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    
+    <!-- Soft background silhouette shadow -->
+    <path
+        android:fillColor="#1B000000"
+        android:pathData="M37,51 L54,34 L71,51 L65,51 L65,71 L43,71 L43,51 Z" />
+
+    <!-- Premium mint/teal home loan structure -->
+    <path
+        android:fillColor="#80D5D7"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M34,48 L54,30 L74,48 L68,48 L68,70 L40,70 L40,48 Z" />
+
+    <!-- Internal door indicator -->
+    <path
+        android:fillColor="#004F51"
+        android:pathData="M49,56 L49,70 L59,70 L59,56 Z" />
+
+    <!-- Growth trend line representing mortgages & financial appreciation -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M24,76 L84,30 M70,30 L84,30 L84,44" />
+</vector>
